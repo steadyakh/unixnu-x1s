@@ -66,6 +66,26 @@ static int x1sAcpmSend (uint32_t id, uint32_t cmd[4])
   if (c == 0) { return -1; }
   uint32_t len = X1S_CH (c, q_len), size = X1S_CH (c, q_elem_size);
   if (len == 0 || len > 64 || size < 16 || size > 64) { return -1; }
+  if (X1S_CH (c, type) == 2 && len == 1) {
+    // a one-place channel (TYPE_BUFFER, the DVFS one, 5): no queue -- the message into its place, the APM rung, the
+    // answer with our sequence number back in the other direction's place (HakiOS hakios.exynos_thermal.c)
+    gX1sSeq = gX1sSeq % 63 + 1;
+    uint32_t s1 = gX1sSeq;
+    cmd[0] = (cmd[0] & ~X1S_SEQ_MASK) | s1 << X1S_SEQ_SHIFT;
+    for (uint32_t k = 0; k < size / 4; k++) { x1sWr (gX1sSram + X1S_CH (c, rx_base) + 4 * k, k < 4 ? cmd[k] : 0); }
+    __asm__ volatile ("dsb sy" ::: "memory");
+    x1sWr (gX1sMbox + 0x08, (1U << id) << 16);           // INTGR0
+    for (unsigned w = 0; w <= 5000; w++) {
+      uintptr_t e = gX1sSram + X1S_CH (c, tx_base);
+      if (((x1sRd (e) & X1S_SEQ_MASK) >> X1S_SEQ_SHIFT) == s1) {
+        for (uint32_t k = 0; k < 4; k++) { cmd[k] = x1sRd (e + 4 * k); }
+        x1sWr (gX1sMbox + 0x20, 1U << id);               // INTCR1
+        return 0;
+      }
+      IODelay (10);
+    }
+    return -1;
+  }
   uint32_t front = x1sRd (gX1sSram + X1S_CH (c, rx_front)), next = (front + 1) % len;
   for (unsigned w = 0; next == x1sRd (gX1sSram + X1S_CH (c, rx_rear)); w++) {
     if (w > 5000) { return -1; }                         // 50 ms
@@ -129,6 +149,28 @@ static void __attribute__((noreturn)) x1sPowerOff (const char *why, int celsius)
   for (;;) { __asm__ volatile ("wfi"); }                             // a USB cable keeps the power chip on: wait here
 }
 
+// CPU clocks (boot-arg cpu_gov=1; the owner's OK, 28 Nov: "Yes go ahead", as iOS 16's cpu_gov=1): every second, from
+// the hottest CPU zone just read -- under 50 C the A76s (APM DVFS domain 3) at 2392000 kHz and the A55s (domain 2) at
+// 2002000; 50-59 C 1794000 / 1586000; 60 C and over 1066000 (S-BOOT's own). The Mongooses are never touched; the
+// power-off at gX1sStop is unchanged. One message per change, on channel 5 (ACPM_CH_DVFS, ACPM_FREQ_REQ = 0).
+static uint32_t gX1sGov = 0, gX1sGovA76 = 0, gX1sGovA55 = 0, gX1sGovSaid = 0;
+
+static void x1sGov (int hottest)
+{
+  if (!gX1sGov || hottest < 0) { return; }
+  uint32_t a76, a55;
+  if (hottest >= 60) { a76 = 1066000; a55 = 1066000; }
+  else if (hottest >= 50) { a76 = 1794000; a55 = 1586000; }
+  else { a76 = 2392000; a55 = 2002000; }
+  int r76 = 0, r55 = 0;
+  bool changed = false;
+  if (a76 != gX1sGovA76) { uint32_t q[4] = {3, a76, 0, 0}; r76 = x1sAcpmSend (5, q); gX1sGovA76 = a76; changed = true; }
+  if (a55 != gX1sGovA55) { uint32_t q[4] = {2, a55, 0, 0}; r55 = x1sAcpmSend (5, q); gX1sGovA55 = a55; changed = true; }
+  if (changed && gX1sGovSaid++ < 20) {
+    IOLog ("x1s cpu_gov: hottest %d C: A76 %u MHz (APM %d), A55 %u MHz (APM %d)\n", hottest, a76 / 1000, r76, a55 / 1000, r55);
+  }
+}
+
 static void x1sHeatThread (void *, wait_result_t)
 {
   int strikes = 0, gpuStrikes = 0, blindMs = 0, lastStep = 0;
@@ -155,6 +197,7 @@ static void x1sHeatThread (void *, wait_result_t)
       strikes = hottest >= static_cast<int> (gX1sStop) ? strikes + 1 : 0;
       gpuStrikes = t[3] >= static_cast<int> (gX1sGpuStop) ? gpuStrikes + 1 : 0;
       if (strikes >= 2) { x1sPowerOff ("a CPU zone at or above the limit", hottest); }
+      x1sGov (hottest);
       if (gpuStrikes >= 2) { x1sPowerOff ("the GPU zone at or above its limit", t[3]); }
     }
     IOSleep (1000);
@@ -166,6 +209,7 @@ static void x1sHeatStart (void)
   uint32_t v;
   if (PE_parse_boot_argn ("x1s_heat_stop", &v, sizeof (v)) && v >= 20 && v <= 70) { gX1sStop = v; }
   if (PE_parse_boot_argn ("x1s_heat_gpu_stop", &v, sizeof (v)) && v >= 20 && v <= 70) { gX1sGpuStop = v; }
+  if (PE_parse_boot_argn ("cpu_gov", &v, sizeof (v)) && v != 0) { gX1sGov = 1; }
   gX1sSram = x1sMap (X1S_ACPM_SRAM_PA, X1S_ACPM_SRAM_SIZE);
   gX1sMbox = x1sMap (X1S_ACPM_MBOX_PA, 0x1000);
   gX1sPmu = x1sMap (X1S_PMU_PA, 0x1000);

@@ -29,10 +29,12 @@ struct X1sAcpmChannel {
 };
 
 static uintptr_t gX1sSram = 0, gX1sMbox = 0, gX1sPmu = 0;
+static IOLock *gX1sAcpmLock = nullptr;
 static uint32_t gX1sSeq = 0, gX1sStop = 70, gX1sGpuStop = 60;
 extern "C" {
 volatile int32_t x1s_heat_zone[4] = {-1, -1, -1, -1};   // last reading per zone, for a debugger / later sysctl
 void x1s_heat_report (const int32_t *zones, uint32_t count);   // the kernel's (x1s_gpu_glue.c): the Mali driver's G3D reading
+void x1s_acpm_register (int (*fn)(uint32_t channel, uint32_t cmd[4]));
 volatile uint32_t x1s_heat_reads = 0;
 }
 
@@ -63,10 +65,13 @@ static uintptr_t x1sChannel (uint32_t id)
 // cmd[4] to the APM on a queue channel, its answer back in cmd: 0 or -1 (only the heat guard uses the APM here)
 static int x1sAcpmSend (uint32_t id, uint32_t cmd[4])
 {
+  if (gX1sAcpmLock != nullptr) { IOLockLock (gX1sAcpmLock); }
+  int res = -1;
   uintptr_t c = x1sChannel (id);
-  if (c == 0) { return -1; }
+  if (c == 0) { goto out; }
+  {
   uint32_t len = X1S_CH (c, q_len), size = X1S_CH (c, q_elem_size);
-  if (len == 0 || len > 64 || size < 16 || size > 64) { return -1; }
+  if (len == 0 || len > 64 || size < 16 || size > 64) { goto out; }
   if (X1S_CH (c, type) == 2 && len == 1) {
     // a one-place channel (TYPE_BUFFER, the DVFS one, 5): no queue -- the message into its place, the APM rung, the
     // answer with our sequence number back in the other direction's place (HakiOS hakios.exynos_thermal.c)
@@ -81,15 +86,16 @@ static int x1sAcpmSend (uint32_t id, uint32_t cmd[4])
       if (((x1sRd (e) & X1S_SEQ_MASK) >> X1S_SEQ_SHIFT) == s1) {
         for (uint32_t k = 0; k < 4; k++) { cmd[k] = x1sRd (e + 4 * k); }
         x1sWr (gX1sMbox + 0x20, 1U << id);               // INTCR1
-        return 0;
+        res = 0;
+        goto out;
       }
       IODelay (10);
     }
-    return -1;
+    goto out;
   }
   uint32_t front = x1sRd (gX1sSram + X1S_CH (c, rx_front)), next = (front + 1) % len;
   for (unsigned w = 0; next == x1sRd (gX1sSram + X1S_CH (c, rx_rear)); w++) {
-    if (w > 5000) { return -1; }                         // 50 ms
+    if (w > 5000) { goto out; }                         // 50 ms
     IODelay (10);
   }
   gX1sSeq = gX1sSeq % 63 + 1;
@@ -112,11 +118,15 @@ static int x1sAcpmSend (uint32_t id, uint32_t cmd[4])
       rear = (rear + 1) % len;
       x1sWr (gX1sSram + X1S_CH (c, tx_rear), rear);
       if (rear == x1sRd (gX1sSram + X1S_CH (c, tx_front))) { x1sWr (gX1sMbox + 0x20, 1U << id); }   // INTCR1
-      return 0;
+      res = 0;
+      goto out;
     }
     IODelay (10);
   }
-  return -1;
+  }
+out:
+  if (gX1sAcpmLock != nullptr) { IOLockUnlock (gX1sAcpmLock); }
+  return res;
 }
 
 static int x1sZone (uint32_t zone)
@@ -160,8 +170,8 @@ static void x1sGov (int hottest)
 {
   if (!gX1sGov || hottest < 0) { return; }
   uint32_t a76, a55;
-  if (hottest >= 60) { a76 = 1066000; a55 = 1066000; }
-  else if (hottest >= 50) { a76 = 1794000; a55 = 1586000; }
+  if (hottest >= 62) { a76 = 1066000; a55 = 1066000; }
+  else if (hottest >= 55) { a76 = 1794000; a55 = 1586000; }
   else { a76 = 2392000; a55 = 2002000; }
   int r76 = 0, r55 = 0;
   bool changed = false;
@@ -218,7 +228,9 @@ static void x1sHeatStart (void)
   if (gX1sSram == 0 || gX1sMbox == 0 || gX1sPmu == 0) {
     panic ("x1s heat guard: cannot map the APM or the PMU: no guard, no run");   // the owner's rule: no run without it
   }
-  IOLog ("x1s heat guard: zones from the APM every 1 s; power off at %u C (GPU %u C)\n", gX1sStop, gX1sGpuStop);
+  gX1sAcpmLock = IOLockAlloc ();
+  x1s_acpm_register (&x1sAcpmSend);
+  IOLog ("x1s heat guard: zones from the APM every 1 s; power off at %u C (GPU %u C); ACPM DVFS registered\n", gX1sStop, gX1sGpuStop);
   thread_t thread;
   if (kernel_thread_start (&x1sHeatThread, nullptr, &thread) != KERN_SUCCESS) { panic ("x1s heat guard: no thread"); }
   thread_deallocate (thread);

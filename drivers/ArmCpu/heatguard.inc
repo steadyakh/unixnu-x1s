@@ -32,6 +32,7 @@ static uintptr_t gX1sSram = 0, gX1sMbox = 0, gX1sPmu = 0;
 static uint32_t gX1sSeq = 0, gX1sStop = 70, gX1sGpuStop = 60;
 extern "C" {
 volatile int32_t x1s_heat_zone[4] = {-1, -1, -1, -1};   // last reading per zone, for a debugger / later sysctl
+void x1s_heat_report (const int32_t *zones, uint32_t count);   // the kernel's (x1s_gpu_glue.c): the Mali driver's G3D reading
 volatile uint32_t x1s_heat_reads = 0;
 }
 
@@ -182,6 +183,7 @@ static void x1sHeatThread (void *, wait_result_t)
       x1s_heat_zone[z] = t[z];
       if (z < 3 && t[z] > hottest) { hottest = t[z]; }
     }
+    x1s_heat_report (t, 4);
     x1s_heat_reads = x1s_heat_reads + 1;
     if (hottest < 0) {
       blindMs += 1000;
